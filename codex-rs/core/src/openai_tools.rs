@@ -290,6 +290,69 @@ The shell tool is used to execute shell commands.
         },
     })
 }
+
+fn create_shell_tool_for_sandbox_generic() -> OpenAiTool {
+    let mut properties = BTreeMap::new();
+    properties.insert(
+        "command".to_string(),
+        JsonSchema::Array {
+            items: Box::new(JsonSchema::String { description: None }),
+            description: Some("The command to execute".to_string()),
+        },
+    );
+    properties.insert(
+        "workdir".to_string(),
+        JsonSchema::String {
+            description: Some("Working directory to execute the command in.".to_string()),
+        },
+    );
+    properties.insert(
+        "timeout_ms".to_string(),
+        JsonSchema::Number {
+            description: Some("Timeout for the command in milliseconds.".to_string()),
+        },
+    );
+    properties.insert(
+        "with_escalated_permissions".to_string(),
+        JsonSchema::Boolean {
+            description: Some("Request escalated permissions when a command would otherwise be blocked by the sandbox.".to_string()),
+        },
+    );
+    properties.insert(
+        "justification".to_string(),
+        JsonSchema::String {
+            description: Some("Required iff with_escalated_permissions=true. One sentence explaining why escalation is needed (e.g., write outside CWD, network fetch, git commit).".to_string()),
+        },
+    );
+
+    let description = r#"
+The shell tool executes commands inside a sandbox. Some operations may require escalated permissions depending on the effective sandbox policy.
+
+OPERATIONS THAT OFTEN REQUIRE ESCALATION
+- Reading or writing files outside the current working directory (CWD)
+- Writing to protected paths (e.g., `.git`, `.env`)
+- Applying patches (e.g., `apply_patch`)
+- Package installation (e.g., `npm install`, `pnpm install`)
+- Builds/tests that write to disk (e.g., `cargo build`, `cargo test`)
+- Git commands modifying repository state (e.g., `git commit`)
+- Any network operation when networking is disabled
+
+HOW TO REQUEST ESCALATION
+- Set `with_escalated_permissions = true`
+- Provide a one‑sentence `justification` explaining why escalation is required
+"#.to_string();
+
+    OpenAiTool::Function(ResponsesApiTool {
+        name: "shell".to_string(),
+        description,
+        strict: false,
+        parameters: JsonSchema::Object {
+            properties,
+            required: Some(vec!["command".to_string()]),
+            additional_properties: Some(false),
+        },
+    })
+}
 fn create_view_image_tool() -> OpenAiTool {
     // Support only local filesystem path.
     let mut properties = BTreeMap::new();
@@ -528,7 +591,7 @@ pub(crate) fn get_openai_tools(
             tools.push(create_shell_tool());
         }
         ConfigShellToolType::ShellWithRequest => {
-            tools.push(create_shell_tool_for_sandbox());
+            tools.push(create_shell_tool_for_sandbox_generic());
         }
         ConfigShellToolType::LocalShell => {
             tools.push(OpenAiTool::LocalShell {});
