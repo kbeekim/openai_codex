@@ -353,6 +353,8 @@ HOW TO REQUEST ESCALATION
         },
     })
 }
+
+/* removed upstream refactor variant of create_shell_tool_for_sandbox() during rebase; using param-based and generic variants instead */
 fn create_view_image_tool() -> OpenAiTool {
     // Support only local filesystem path.
     let mut properties = BTreeMap::new();
