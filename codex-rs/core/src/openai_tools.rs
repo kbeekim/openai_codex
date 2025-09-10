@@ -198,18 +198,18 @@ fn create_shell_tool() -> OpenAiTool {
 const SHELL_TOOL_DESCRIPTION: &str = r#"
 The shell tool executes shell commands inside a Landlock-style sandbox. Some operations may require escalated permissions depending on the *effective sandbox policy* (communicated separately at runtime).
 
-POLICY REFERENCE (names + descriptions)
-- SandboxPolicy::ReadOnly
+POLICY REFERENCE (XML tokens as in <environment_context>)
+- read-only
   - Description: Filesystem is read-only; no writes allowed. Some operations (including applying patches) are blocked unless escalated.
   - Implications: Writing any file, applying patches, modifying VCS state, running installers/builds that write to disk will require escalation.
 
-- SandboxPolicy::WorkspaceWrite { network_access: bool }
-  - Description: Write access allowed within the current workspace (CWD), but writes outside CWD and to protected paths require escalation. Network availability depends on `network_access`.
+- workspace-write
+  - Description: Write access allowed within the current workspace (CWD), but writes outside CWD and to protected paths require escalation. Network availability is reflected by `<network_access>` (enabled|restricted).
   - Implications:
     - Escalation required for: reading/writing outside CWD; writing to protected paths (e.g., `.git`, `.env`).
-    - If `network_access == false`, commands needing the internet (e.g., `npm install` fetching packages) also require escalation.
+    - If `<network_access>` is `restricted`, commands needing the internet (e.g., `npm install` fetching packages) also require escalation.
 
-- SandboxPolicy::DangerFullAccess
+- danger-full-access
   - Description: Broadly permissive. Commands typically run without sandbox restrictions.
   - Implications: Escalation is usually unnecessary, but may still be requested for sensitive operations if desired.
 
@@ -235,7 +235,7 @@ EXAMPLES (commonly escalated)
 
 GUIDANCE
 - If unsure whether a command will be blocked, prefer setting `with_escalated_permissions=true` with a clear justification.
-- The effective policy (ReadOnly / WorkspaceWrite{network_access} / DangerFullAccess) is provided separately; the above reference tells you how each policy behaves.
+- The effective policy (`<sandbox_mode>`: read-only | workspace-write | danger-full-access; `<network_access>`: enabled | restricted) is provided separately; the above reference tells you how each policy behaves.
 "#;
 
 fn create_shell_tool_for_sandbox() -> OpenAiTool {
