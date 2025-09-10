@@ -65,12 +65,12 @@ mod wrapping;
 #[cfg(not(debug_assertions))]
 mod updates;
 
-pub use cli::Cli;
-
 use crate::onboarding::TrustDirectorySelection;
 use crate::onboarding::onboarding_screen::OnboardingScreenArgs;
 use crate::onboarding::onboarding_screen::run_onboarding_app;
 use crate::tui::Tui;
+pub use cli::Cli;
+use codex_core::config_types::OtelExporterKind;
 
 // (tests access modules directly within the crate)
 
@@ -222,11 +222,44 @@ pub async fn run_main(
             .map_err(|e| std::io::Error::other(format!("OSS setup failed: {e}")))?;
     }
 
-    let _ = tracing_subscriber::registry().with(file_layer).try_init();
+    let otel = codex_core::otel_init::build_provider(&config, env!("CARGO_PKG_VERSION"));
 
-    run_ratatui_app(cli, config, should_show_trust_screen)
+    #[allow(clippy::print_stderr)]
+    let otel = match otel {
+        Ok(otel) => otel,
+        Err(e) if config.otel.exporter == OtelExporterKind::OtlpFile => {
+            eprintln!("Could not create trace log file: {e}");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("Could not create otel exporter: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    if let Some(provider) = otel.as_ref() {
+        let tracer = provider.tracer();
+        let otel_layer = tracing_opentelemetry::OpenTelemetryLayer::new(tracer).with_filter(
+            tracing_subscriber::filter::filter_fn(codex_core::otel_init::codex_export_filter),
+        );
+
+        let _ = tracing_subscriber::registry()
+            .with(file_layer)
+            .with(otel_layer)
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::registry().with(file_layer).try_init();
+    };
+
+    let app_result = run_ratatui_app(cli, config, should_show_trust_screen)
         .await
-        .map_err(|err| std::io::Error::other(err.to_string()))
+        .map_err(|err| std::io::Error::other(err.to_string()));
+
+    if let Some(provider) = otel {
+        provider.shutdown();
+    }
+
+    app_result
 }
 
 async fn run_ratatui_app(
