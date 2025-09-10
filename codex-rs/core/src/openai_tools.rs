@@ -198,7 +198,7 @@ fn create_shell_tool() -> OpenAiTool {
 const SHELL_TOOL_DESCRIPTION: &str = r#"
 The shell tool executes shell commands inside a Landlock-style sandbox. Some operations may require escalated permissions depending on the *effective sandbox policy* (communicated separately at runtime).
 
-POLICY REFERENCE (XML tokens as in <environment_context>)
+POLICY REFERENCE
 - read-only
   - Description: Filesystem is read-only; no writes allowed. Some operations (including applying patches) are blocked unless escalated.
   - Implications: Writing any file, applying patches, modifying VCS state, running installers/builds that write to disk will require escalation.
