@@ -15,6 +15,7 @@ use crate::model_provider_info::built_in_model_providers;
 use crate::openai_model_info::get_model_info;
 use crate::protocol::AskForApproval;
 use crate::protocol::SandboxPolicy;
+use anyhow::Context;
 use codex_protocol::config_types::ReasoningEffort;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::config_types::SandboxMode;
@@ -24,6 +25,8 @@ use codex_protocol::mcp_protocol::Tools;
 use codex_protocol::mcp_protocol::UserSavedConfig;
 use dirs::home_dir;
 use serde::Deserialize;
+use serde::Serialize;
+use serde_json;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -32,6 +35,7 @@ use toml::Value as TomlValue;
 use toml_edit::DocumentMut;
 
 const OPENAI_DEFAULT_MODEL: &str = "gpt-5";
+pub const GPT5_HIGH_MODEL: &str = "gpt-5-high";
 
 /// Maximum number of bytes of the documentation that will be embedded. Larger
 /// files are *silently truncated* to this size so we do not take up too much of
@@ -39,6 +43,54 @@ const OPENAI_DEFAULT_MODEL: &str = "gpt-5";
 pub(crate) const PROJECT_DOC_MAX_BYTES: usize = 32 * 1024; // 32 KiB
 
 const CONFIG_TOML_FILE: &str = "config.toml";
+const INTERNAL_STORAGE_FILE: &str = "internal_storage.json";
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct InternalStorage {
+    #[serde(default)]
+    gpt_5_high_model_prompt_seen: bool,
+}
+
+// TODO(jif) generalise all the file writers.
+impl InternalStorage {
+    fn load(codex_home: &Path) -> Option<Self> {
+        let storage_path = codex_home.join(INTERNAL_STORAGE_FILE);
+        let serialized = match std::fs::read_to_string(&storage_path) {
+            Ok(serialized) => serialized,
+            Err(error) => {
+                tracing::warn!("failed to read internal storage: {error:?}");
+                return None;
+            }
+        };
+
+        serde_json::from_str::<Self>(&serialized)
+            .map_err(|error| tracing::warn!("failed to parse internal storage: {error:?}"))
+            .ok()
+    }
+
+    async fn persist(&self, codex_home: &Path) -> anyhow::Result<()> {
+        let serialized = serde_json::to_string_pretty(self)?;
+
+        tokio::fs::create_dir_all(codex_home)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to create Codex home directory at {}",
+                    codex_home.display()
+                )
+            })?;
+
+        let storage_path = codex_home.join(INTERNAL_STORAGE_FILE);
+        tokio::fs::write(&storage_path, serialized)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to persist internal storage at {}",
+                    storage_path.display()
+                )
+            })
+    }
+}
 
 /// Application configuration loaded from disk and merged with overrides.
 #[derive(Debug, Clone, PartialEq)]
@@ -333,6 +385,137 @@ pub fn set_project_trusted(codex_home: &Path, project_path: &Path) -> anyhow::Re
 
     // atomically move the tmp file into config.toml
     tmp_file.persist(config_path)?;
+
+    Ok(())
+}
+
+pub async fn record_gpt5_high_prompt_choice(
+    codex_home: &Path,
+    switch_default_model: bool,
+) -> anyhow::Result<()> {
+    if switch_default_model {
+        let config_path = codex_home.join(CONFIG_TOML_FILE);
+        let mut doc = match std::fs::read_to_string(&config_path) {
+            Ok(serialized) => serialized.parse::<DocumentMut>()?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => DocumentMut::new(),
+            Err(err) => return Err(err.into()),
+        };
+
+        doc.as_table_mut()["model"] = toml_edit::value(GPT5_HIGH_MODEL);
+        tokio::fs::create_dir_all(codex_home)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to create Codex home directory at {}",
+                    codex_home.display()
+                )
+            })?;
+        let serialized = doc.to_string();
+        tokio::fs::write(&config_path, serialized)
+            .await
+            .with_context(|| {
+                format!("failed to persist config.toml at {}", config_path.display())
+            })?;
+    }
+
+    let mut storage = InternalStorage::load(codex_home).unwrap_or_default();
+    storage.gpt_5_high_model_prompt_seen = true;
+    storage.persist(codex_home).await?;
+
+    Ok(())
+}
+
+fn ensure_profile_table<'a>(
+    doc: &'a mut DocumentMut,
+    profile_name: &str,
+) -> anyhow::Result<&'a mut toml_edit::Table> {
+    let mut created_profiles_table = false;
+    {
+        let root = doc.as_table_mut();
+        let needs_table = !root.contains_key("profiles")
+            || root
+                .get("profiles")
+                .and_then(|item| item.as_table())
+                .is_none();
+        if needs_table {
+            root.insert("profiles", toml_edit::table());
+            created_profiles_table = true;
+        }
+    }
+
+    let Some(profiles_table) = doc["profiles"].as_table_mut() else {
+        return Err(anyhow::anyhow!(
+            "profiles table missing after initialization"
+        ));
+    };
+
+    if created_profiles_table {
+        profiles_table.set_implicit(true);
+    }
+
+    let needs_profile_table = !profiles_table.contains_key(profile_name)
+        || profiles_table
+            .get(profile_name)
+            .and_then(|item| item.as_table())
+            .is_none();
+    if needs_profile_table {
+        profiles_table.insert(profile_name, toml_edit::table());
+    }
+
+    let Some(profile_table) = profiles_table
+        .get_mut(profile_name)
+        .and_then(|item| item.as_table_mut())
+    else {
+        return Err(anyhow::anyhow!(format!(
+            "profile table missing for {profile_name}"
+        )));
+    };
+
+    profile_table.set_implicit(false);
+    Ok(profile_table)
+}
+
+pub async fn persist_model_selection(
+    codex_home: &Path,
+    active_profile: Option<&str>,
+    model: &str,
+    effort: ReasoningEffort,
+) -> anyhow::Result<()> {
+    let config_path = codex_home.join(CONFIG_TOML_FILE);
+    let serialized = match tokio::fs::read_to_string(&config_path).await {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err.into()),
+    };
+
+    let mut doc = if serialized.is_empty() {
+        DocumentMut::new()
+    } else {
+        serialized.parse::<DocumentMut>()?
+    };
+
+    if let Some(profile_name) = active_profile {
+        let profile_table = ensure_profile_table(&mut doc, profile_name)?;
+        profile_table["model"] = toml_edit::value(model);
+        profile_table["model_reasoning_effort"] = toml_edit::value(effort.to_string());
+    } else {
+        let table = doc.as_table_mut();
+        table["model"] = toml_edit::value(model);
+        table["model_reasoning_effort"] = toml_edit::value(effort.to_string());
+    }
+
+    tokio::fs::create_dir_all(codex_home)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to create Codex home directory at {}",
+                codex_home.display()
+            )
+        })?;
+
+    tokio::fs::write(&config_path, doc.to_string())
+        .await
+        .with_context(|| format!("failed to persist config.toml at {}", config_path.display()))?;
 
     Ok(())
 }
@@ -765,6 +948,11 @@ impl Config {
             Self::get_base_instructions(experimental_instructions_path, &resolved_cwd)?;
         let base_instructions = base_instructions.or(file_base_instructions);
 
+        let mut tui = cfg.tui.unwrap_or_default();
+        if let Some(storage) = InternalStorage::load(&codex_home) {
+            tui.gpt_5_high_model_prompt_seen = storage.gpt_5_high_model_prompt_seen;
+        }
+
         let config = Self {
             model,
             model_family,
@@ -788,7 +976,7 @@ impl Config {
             codex_home,
             history,
             file_opener: cfg.file_opener.unwrap_or(UriBasedFileOpener::VsCode),
-            tui: cfg.tui.unwrap_or_default(),
+            tui,
             codex_linux_sandbox_exe,
 
             hide_agent_reasoning: cfg.hide_agent_reasoning.unwrap_or(false),
@@ -929,6 +1117,7 @@ mod tests {
 
     use super::*;
     use pretty_assertions::assert_eq;
+    use serde_json::json;
     use tempfile::TempDir;
 
     #[test]
@@ -1017,6 +1206,117 @@ exclude_slash_tmp = true
             },
             sandbox_workspace_write_cfg.derive_sandbox_policy(sandbox_mode_override)
         );
+    }
+
+    #[test]
+    fn load_config_reads_internal_storage_prompt_state() -> std::io::Result<()> {
+        let codex_home = TempDir::new()?;
+        let cwd = TempDir::new()?;
+
+        let storage_path = codex_home.path().join(INTERNAL_STORAGE_FILE);
+        std::fs::write(
+            &storage_path,
+            json!({ "gpt_5_high_model_prompt_seen": true }).to_string(),
+        )?;
+
+        let config = Config::load_from_base_config_with_overrides(
+            ConfigToml::default(),
+            ConfigOverrides {
+                cwd: Some(cwd.path().to_path_buf()),
+                ..ConfigOverrides::default()
+            },
+            codex_home.path().to_path_buf(),
+        )?;
+
+        assert!(config.tui.gpt_5_high_model_prompt_seen);
+
+        Ok(())
+    }
+
+    #[test]
+    fn load_config_uses_config_prompt_when_storage_missing() -> std::io::Result<()> {
+        let codex_home = TempDir::new()?;
+        let cwd = TempDir::new()?;
+
+        let config = Config::load_from_base_config_with_overrides(
+            ConfigToml {
+                tui: Some(Tui {
+                    gpt_5_high_model_prompt_seen: true,
+                }),
+                ..ConfigToml::default()
+            },
+            ConfigOverrides {
+                cwd: Some(cwd.path().to_path_buf()),
+                ..ConfigOverrides::default()
+            },
+            codex_home.path().to_path_buf(),
+        )?;
+
+        assert!(config.tui.gpt_5_high_model_prompt_seen);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recording_prompt_choice_persists_internal_storage() -> anyhow::Result<()> {
+        let codex_home = TempDir::new()?;
+
+        record_gpt5_high_prompt_choice(codex_home.path(), false).await?;
+
+        let stored_contents =
+            std::fs::read_to_string(codex_home.path().join(INTERNAL_STORAGE_FILE))?;
+        let storage: InternalStorage = serde_json::from_str(&stored_contents)?;
+        assert!(storage.gpt_5_high_model_prompt_seen);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn persist_model_selection_updates_defaults() -> anyhow::Result<()> {
+        let codex_home = TempDir::new()?;
+
+        persist_model_selection(
+            codex_home.path(),
+            None,
+            "gpt-5-high-new",
+            ReasoningEffort::High,
+        )
+        .await?;
+
+        let serialized =
+            tokio::fs::read_to_string(codex_home.path().join(CONFIG_TOML_FILE)).await?;
+        let parsed: ConfigToml = toml::from_str(&serialized)?;
+
+        assert_eq!(parsed.model.as_deref(), Some("gpt-5-high-new"));
+        assert_eq!(parsed.model_reasoning_effort, Some(ReasoningEffort::High));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn persist_model_selection_updates_profile() -> anyhow::Result<()> {
+        let codex_home = TempDir::new()?;
+
+        persist_model_selection(
+            codex_home.path(),
+            Some("dev"),
+            "gpt-5-high-new",
+            ReasoningEffort::Low,
+        )
+        .await?;
+
+        let serialized =
+            tokio::fs::read_to_string(codex_home.path().join(CONFIG_TOML_FILE)).await?;
+        let parsed: ConfigToml = toml::from_str(&serialized)?;
+        let profile = parsed
+            .profiles
+            .get("dev")
+            .expect("profile should be created");
+
+        assert_eq!(profile.model.as_deref(), Some("gpt-5-high-new"));
+        assert_eq!(profile.model_reasoning_effort, Some(ReasoningEffort::Low));
+
+        Ok(())
     }
 
     struct PrecedenceTestFixture {
